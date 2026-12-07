@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::stdout,
+    num::NonZeroU64,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant}, process::{Command},
@@ -301,6 +302,19 @@ enum MergeRequestsOptions {
 struct LogOptions {
     /// Job ID
     job_id: u64,
+
+    /// Poll interval in minutes. Re-fetch the full trace and print only new bytes.
+    #[structopt(long, short = "f")]
+    follow: Option<NonZeroU64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JobStatus {
+    status: String,
+}
+
+fn job_status_is_terminal(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "canceled" | "skipped")
 }
 
 #[derive(Debug, StructOpt, Clone)]
@@ -1520,14 +1534,36 @@ impl Main {
         }
     }
 
-    async fn handle_log(
-        opts: LogOptions,
+    /// Returns false when stdout is closed (broken pipe).
+    fn write_stdout(bytes: &[u8]) -> Result<bool, Error> {
+        let mut stdout = std::io::stdout();
+        if let Err(e) = stdout.write_all(bytes) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(false);
+            }
+            return Err(e.into());
+        }
+        if let Err(e) = stdout.flush() {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(false);
+            }
+            return Err(e.into());
+        }
+        Ok(true)
+    }
+
+    /// Fetch the full job trace and write only the bytes past `seen`.
+    /// A shorter trace replaces what we already printed (GitLab drops the head
+    /// past the trace size limit), so `seen` resets to the new length.
+    async fn print_new_trace(
         config: &Config,
         client: &AsyncGitlab,
-    ) -> Result<(), Error> {
+        job_id: u64,
+        seen: &mut usize,
+    ) -> Result<bool, Error> {
         let endpoint = projects::jobs::JobTrace::builder()
             .project(config.project.clone())
-            .job(opts.job_id)
+            .job(job_id)
             .build()
             .map_err(Error::BuilderError)?;
 
@@ -1536,19 +1572,60 @@ impl Main {
             .await
             .map_err(|x| Error::BoxError(Box::new(x)))?;
 
-        let mut stdout = std::io::stdout();
-        if let Err(e) = stdout.write_all(&bytes) {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(e.into());
-            }
-            return Ok(());
+        let chunk: &[u8] = if bytes.len() >= *seen {
+            &bytes[*seen..]
+        } else {
+            &bytes
+        };
+        *seen = bytes.len();
+        if chunk.is_empty() {
+            return Ok(true);
         }
-        if let Err(e) = stdout.flush() {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(e.into());
+        Self::write_stdout(chunk)
+    }
+
+    async fn fetch_job_status(
+        config: &Config,
+        client: &AsyncGitlab,
+        job_id: u64,
+    ) -> Result<String, Error> {
+        let endpoint = projects::jobs::Job::builder()
+            .project(config.project.clone())
+            .job(job_id)
+            .build()
+            .map_err(Error::BuilderError)?;
+        let job: JobStatus = endpoint
+            .query_async(client)
+            .await
+            .map_err(|x| Error::BoxError(Box::new(x)))?;
+        Ok(job.status)
+    }
+
+    async fn handle_log(
+        opts: LogOptions,
+        config: &Config,
+        client: &AsyncGitlab,
+    ) -> Result<(), Error> {
+        let mut seen = 0usize;
+        loop {
+            if !Self::print_new_trace(config, client, opts.job_id, &mut seen).await? {
+                return Ok(());
             }
+            let minutes = if let Some(minutes) = opts.follow {
+                minutes
+            } else {
+                return Ok(());
+            };
+            let status = Self::fetch_job_status(config, client, opts.job_id).await?;
+            if job_status_is_terminal(&status) {
+                Self::print_new_trace(config, client, opts.job_id, &mut seen).await?;
+                return Ok(());
+            }
+            if matches!(status.as_str(), "pending" | "created" | "manual") {
+                eprintln!("Job {} status: {}", opts.job_id, status);
+            }
+            sleep(Duration::from_secs(minutes.get() * 60)).await;
         }
-        Ok(())
     }
 
     async fn handle_wait(

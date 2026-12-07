@@ -38,7 +38,7 @@ impl<'a> Endpoint for PipelineBridges<'a> {
         .into()
     }
 
-    fn parameters(&self) -> QueryParams {
+    fn parameters(&self) -> QueryParams<'_> {
         let params = QueryParams::default();
         params
     }

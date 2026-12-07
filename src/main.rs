@@ -487,7 +487,7 @@ use tui::{
 static CHECK_FAILURE: Color = Color::Rgb(255, 150, 0);
 
 impl Job {
-    fn styled_status(&self) -> Span {
+    fn styled_status(&self) -> Span<'_> {
         Span::styled(
             &self.status,
             Style::default().fg(match self.status.as_str() {
@@ -610,7 +610,7 @@ impl<T> Updatable<Vec<T>> {
     }
 
     fn end(&self, s: &mut tui::widgets::TableState, visible: Option<usize>) {
-        s.select(Some(std::usize::MAX));
+        s.select(Some(usize::MAX));
         self.fix_selected(s, visible)
     }
 }

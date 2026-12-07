@@ -1184,6 +1184,9 @@ struct Main {
     prev_mode: Vec<RunMode>,
     mode: RunMode,
     selected_pipeline: tui::widgets::TableState,
+    /// Pipeline to reselect after returning to the pipeline list. The list is
+    /// cleared and refetched on the way back, which would otherwise select row 0.
+    restore_pipeline_id: Option<u64>,
     selected_job: tui::widgets::TableState,
     selected_pipediff: tui::widgets::TableState,
     selected_merge_request: tui::widgets::TableState,
@@ -1862,6 +1865,7 @@ impl Main {
             terminal,
             state,
             selected_pipeline: Default::default(),
+            restore_pipeline_id: None,
             selected_job: Default::default(),
             selected_pipediff: Default::default(),
             selected_merge_request: Default::default(),
@@ -2230,6 +2234,7 @@ impl Main {
             .pipelines
             .fix_selected(&mut self.selected_pipeline, Some(self.pipelines.len()));
         let selected_pipeline = &mut self.selected_pipeline;
+        let restore_pipeline_id = &mut self.restore_pipeline_id;
         let pipeline_ids = &mut self.pipelines;
         let ignored_pipeline_ids = &self.ignored_pipeline_ids;
         let sparkline = Self::status_line(&*state, self.auto_refresh);
@@ -2388,6 +2393,16 @@ impl Main {
 
 
                     items.push(Row::new(v));
+                }
+            }
+
+            if restore_pipeline_id.is_some() {
+                let visible_ids: Vec<u64> = pipeline_ids.iter().map(|pipeline| pipeline.id).collect();
+                let (index, pending) =
+                    Self::restore_pipeline_selection(&visible_ids, *restore_pipeline_id);
+                *restore_pipeline_id = pending;
+                if let Some(index) = index {
+                    selected_pipeline.select(Some(index));
                 }
             }
 
@@ -2949,10 +2964,38 @@ impl Main {
         Ok(())
     }
 
+    /// Where to put the pipeline cursor after a refetch.
+    ///
+    /// An empty visible list means the data is not back yet, so the pending id
+    /// is kept. A non-empty list consumes the pending id: the matching row is
+    /// selected, or nothing is selected when that pipeline is gone.
+    fn restore_pipeline_selection(
+        visible_ids: &[u64],
+        pending: Option<u64>,
+    ) -> (Option<usize>, Option<u64>) {
+        let Some(id) = pending else {
+            return (None, None);
+        };
+        if visible_ids.is_empty() {
+            return (None, Some(id));
+        }
+        match visible_ids.iter().position(|pipeline_id| *pipeline_id == id) {
+            Some(index) => (Some(index), None),
+            None => (None, None),
+        }
+    }
+
     async fn go_to_previous_mode(&mut self) -> Result<(), Error> {
         if let Some(mode) = self.prev_mode.pop() {
             self.mode = mode;
             self.first_load = true;
+
+            if let RunMode::Pipelines(_) = &self.mode {
+                self.restore_pipeline_id = self
+                    .selected_pipeline
+                    .selected()
+                    .and_then(|index| self.pipelines.get(index).map(|pipeline| pipeline.id));
+            }
 
             // Clear data for the mode we're returning to so it gets refreshed
             let mut state = self.state.lock().await;
@@ -4087,6 +4130,35 @@ origin\thttps://github.com/other/repo.git (push)
         assert_eq!(
             Main::project_from_remotes_output(output, "git.example.com"),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_selection_tests {
+    use super::Main;
+
+    #[test]
+    fn empty_list_keeps_pending_id() {
+        assert_eq!(
+            Main::restore_pipeline_selection(&[], Some(42)),
+            (None, Some(42))
+        );
+    }
+
+    #[test]
+    fn id_in_the_middle_is_selected_and_pending_cleared() {
+        assert_eq!(
+            Main::restore_pipeline_selection(&[9, 8, 7, 6], Some(7)),
+            (Some(2), None)
+        );
+    }
+
+    #[test]
+    fn missing_id_clears_pending_and_does_not_select() {
+        assert_eq!(
+            Main::restore_pipeline_selection(&[9, 8, 7], Some(1)),
+            (None, None)
         );
     }
 }

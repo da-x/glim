@@ -1855,6 +1855,7 @@ impl Main {
         let mut stdout = stdout();
         let terminal = if !opt.debug && !opt.non_interactive {
             execute!(stdout, EnterAlternateScreen)?;
+            Self::normal_cursor_keys(&mut stdout)?;
             let backend = CrosstermBackend::new(stdout);
             Some(Terminal::new(backend)?)
         } else {
@@ -3778,15 +3779,29 @@ impl Main {
         Ok(())
     }
 
+    /// Ask the terminal for normal cursor keys and a numeric keypad.
+    ///
+    /// Application mode sends Up and Down as `ESC O A` and `ESC O B`. Crossterm
+    /// 0.19 drops those sequences, so the list does not move. PageUp and
+    /// PageDown stay `ESC [ 5 ~` and `ESC [ 6 ~`, which is why paging still
+    /// works. A pane can already be in application mode when glim starts.
+    fn normal_cursor_keys(out: &mut impl Write) -> Result<(), Error> {
+        out.write_all(b"\x1b[?1l\x1b>")?;
+        out.flush()?;
+        Ok(())
+    }
+
     fn gain_terminal(&mut self) -> Result<(), Error> {
         enable_raw_mode()?;
         let mut stdout = stdout();
         execute!(stdout, EnterAlternateScreen)?;
+        Self::normal_cursor_keys(&mut stdout)?;
         Ok(())
     }
 
     fn release_terminal(&mut self) -> Result<(), Error> {
         disable_raw_mode()?;
+        Self::normal_cursor_keys(&mut stdout())?;
         execute!(
             self.terminal.as_mut().unwrap().backend_mut(),
             LeaveAlternateScreen,
